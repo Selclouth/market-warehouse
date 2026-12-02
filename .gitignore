@@ -6,6 +6,8 @@
 
 # Local SQLite database files
 data/*.db
+# Except the warehouse itself, committed so the hosted dashboard has data
+!data/market.db
 
 # Python cache directories and compiled bytecode
 __pycache__/
