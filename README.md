@@ -1,8 +1,8 @@
 # market-warehouse
 
 ETL pipeline and equity screener. Ingests daily OHLCV for the S&P 100
-into SQLite, runs data-quality checks, and builds momentum/volatility
-screens with SQL window functions.
+into SQLite, runs data-quality checks, and builds momentum, total-return
+and volatility screens with SQL window functions.
 
 ## Dashboard
 
@@ -55,8 +55,8 @@ data, which isn't free.
 backfill runs in minutes; Alpha Vantage (25 req/day) and Tiingo
 (50 req/hr) would take days and hours. Tradeoff is that yfinance is
 unofficial and can break, so vendor code stays isolated in
-`src/fetch.py` and nothing else imports it. Tiingo configured as
-fallback and cross-validation source.
+`src/fetch.py` and nothing else imports it. There is no fallback
+source: if Yahoo breaks, `src/fetch.py` is the one file to change.
 
 **Price adjustment:** originally planned to store raw OHLCV plus a
 separate corporate actions table and adjust for splits in SQL at query
@@ -73,8 +73,18 @@ split, so raw prices aren't actually immutable the way "append-only"
 implies — the loader's upsert-on-conflict handles that fine as long as
 the symbol gets re-fetched. Dividends are not baked into `close`
 (confirmed by comparing to yfinance's separate `Adj Close` column), so
-raw OHLCV is stable with respect to dividends; a future total-return
-screen would still need real dividend-adjustment math.
+raw OHLCV is stable with respect to dividends. Dividend amounts, like
+prices, are split-adjusted at the source (NVDA's pre-split dividend is
+stored as $0.004, not $0.04).
+
+**Total return:** `momentum` is price change only, which understates
+high-yield stocks (Altria's 12-month return goes from +28% price-only to
++36% with dividends). The `total_return` screen compounds a daily factor
+of `(close + dividend) / previous close`, counting each dividend on its
+ex-date, which is equivalent to reinvesting every dividend at that day's
+close. SQLite has no `PRODUCT()` aggregate, so it's computed as
+`EXP(SUM(LN(factor)))`. The dashboard defaults to total return; an
+"Include dividends" toggle switches every chart to price-only.
 
 **Error handling:** `src/fetch.py` distinguishes three failure modes
 (bad symbol, rate limit, no trading days in range) as separate
@@ -92,13 +102,16 @@ matching name and interface.
 
 Phase 0 (setup), Phase 1 (single-symbol fetch), Phase 2 (schema,
 loaders, and resumable backfill), Phase 3 (data-quality checks),
-Phase 4 (momentum/volatility screens), and Phase 5 (dashboard) complete. `data/market.db` holds
-full 5-year history for all 101 S&P 100 constituents (~125k price
-rows), `src/quality.py` runs clean against it, and `src/screens.py`
-ranks the universe by trailing momentum and realized volatility.
+Phase 4 (momentum/volatility screens), Phase 5 (dashboard), Phase 6
+(publishing), Phase 7 (nightly refresh), and total-return screens
+complete. `data/market.db` holds full 5-year history for all 101 S&P
+100 constituents (~125k price rows), `src/quality.py` runs clean
+against it, and `src/screens.py` ranks the universe by trailing price
+momentum, total return, and realized volatility.
 
-Test suite (`pytest`, 46 tests) covers fetch error handling and ticker
+Test suite (`pytest`, 52 tests) covers fetch error handling and ticker
 normalization, loader upserts, backfill's incremental resume logic,
-every data-quality check, and the momentum/volatility SQL against
-independently-computed expected values. Network calls are mocked;
+every data-quality check, the momentum/total-return/volatility SQL
+against independently-computed expected values, the dashboard's data
+layer, and the refresh download logic. Network calls are mocked;
 tests run against an in-memory SQLite db built from `sql/schema.sql`.

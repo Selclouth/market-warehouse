@@ -6,38 +6,47 @@ import sqlite3
 import pandas as pd
 
 from quality import run_checks
-from screens import momentum_screen, volatility_screen
+from screens import momentum_screen, total_return_screen, volatility_screen
 
 
 def risk_return(conn: sqlite3.Connection, lookback_days: int = 252, window_days: int = 63) -> pd.DataFrame:
-    """One row per symbol with both momentum and volatility. Symbols missing
-    either (not enough history) are dropped."""
+    """One row per symbol with price momentum, total return (dividends
+    reinvested), and volatility. Symbols missing any of them (not enough
+    history) are dropped."""
     mom = pd.DataFrame(
         momentum_screen(conn, lookback_days=lookback_days, top_n=None),
         columns=["symbol", "name", "close_start", "close_end", "momentum"],
     )
+    tr = pd.DataFrame(
+        total_return_screen(conn, lookback_days=lookback_days, top_n=None),
+        columns=["symbol", "name", "dividends_per_share", "total_return"],
+    ).drop(columns="name")
     vol = pd.DataFrame(
         volatility_screen(conn, window_days=window_days, top_n=None),
         columns=["symbol", "name", "volatility"],
     ).drop(columns="name")
     sectors = pd.read_sql("SELECT symbol, COALESCE(sector, 'Unknown') AS sector FROM securities", conn)
-    df = mom.merge(vol, on="symbol").merge(sectors, on="symbol")
-    df["return_per_vol"] = df["momentum"] / df["volatility"]
-    return df.sort_values("momentum", ascending=False).reset_index(drop=True)
+    df = mom.merge(tr, on="symbol").merge(vol, on="symbol").merge(sectors, on="symbol")
+    return df.sort_values("total_return", ascending=False).reset_index(drop=True)
 
 
 def price_history(conn: sqlite3.Connection, symbols: list[str], lookback_days: int = 252) -> pd.DataFrame:
     """Closes for `symbols` over each one's last `lookback_days` + 1 sessions
-    (the momentum window, inclusive of its start), indexed to 100 at the start."""
+    (the momentum window, inclusive of its start), indexed to 100 at the start
+    two ways: `indexed` (price only) and `tr_indexed` (dividends reinvested,
+    the same compounding as the total_return screen)."""
     if not symbols:
-        return pd.DataFrame(columns=["symbol", "date", "close", "indexed"])
+        return pd.DataFrame(columns=["symbol", "date", "close", "dividend", "indexed", "tr_indexed"])
     placeholders = ",".join("?" * len(symbols))
     df = pd.read_sql(
         f"""
-        SELECT symbol, date, close FROM (
-            SELECT symbol, date, close,
-                   ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
-            FROM daily_prices WHERE symbol IN ({placeholders})
+        SELECT symbol, date, close, dividend FROM (
+            SELECT p.symbol, p.date, p.close, COALESCE(d.value, 0) AS dividend,
+                   ROW_NUMBER() OVER (PARTITION BY p.symbol ORDER BY p.date DESC) AS rn
+            FROM daily_prices p
+            LEFT JOIN corporate_actions d
+                ON d.symbol = p.symbol AND d.date = p.date AND d.action_type = 'dividend'
+            WHERE p.symbol IN ({placeholders})
         ) WHERE rn <= ?
         ORDER BY symbol, date
         """,
@@ -45,7 +54,12 @@ def price_history(conn: sqlite3.Connection, symbols: list[str], lookback_days: i
         params=[*symbols, lookback_days + 1],
     )
     df["date"] = pd.to_datetime(df["date"])
-    df["indexed"] = df["close"] / df.groupby("symbol")["close"].transform("first") * 100
+    by_symbol = df.groupby("symbol")["close"]
+    df["indexed"] = df["close"] / by_symbol.transform("first") * 100
+    # Daily growth factor including that day's dividend; the first day of
+    # each window is the base (factor 1), so a dividend on it isn't counted.
+    factor = (df["close"] + df["dividend"]) / by_symbol.shift(1)
+    df["tr_indexed"] = factor.fillna(1).groupby(df["symbol"]).cumprod() * 100
     return df
 
 

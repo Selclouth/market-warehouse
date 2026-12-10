@@ -89,12 +89,25 @@ st.title("Market Warehouse")
 
 with st.sidebar:
     st.header("Parameters")
-    lookback_label = st.select_slider("Momentum lookback", list(LOOKBACKS), value="12 months")
+    lookback_label = st.select_slider("Return lookback", list(LOOKBACKS), value="12 months")
     window_label = st.select_slider("Volatility window", list(VOL_WINDOWS), value="3 months")
     lookback, window = LOOKBACKS[lookback_label], VOL_WINDOWS[window_label]
+    include_dividends = st.toggle(
+        "Include dividends",
+        value=True,
+        help="On: total return, with dividends reinvested. Off: price change only.",
+    )
+
+# Every chart reads the return from these, so the toggle switches them all.
+RET_COL = "total_return" if include_dividends else "momentum"
+IDX_COL = "tr_indexed" if include_dividends else "indexed"
+RET_LABEL = "Total return" if include_dividends else "Price return"
 
 db, as_of = current_db()
-df = load_risk_return(db, as_of, lookback, window)
+df = load_risk_return(db, as_of, lookback, window).copy()  # copy: don't mutate the cached frame
+df["ret"] = df[RET_COL]
+df["ret_per_vol"] = df["ret"] / df["volatility"]
+df = df.sort_values("ret", ascending=False).reset_index(drop=True)
 sectors = sorted(df["sector"].unique())
 
 with st.sidebar:
@@ -110,17 +123,17 @@ with st.sidebar:
 # sector never repaints the first two.
 sector_color = {s: SERIES[i] for i, s in enumerate(highlight)}
 
-tab_rr, tab_mom, tab_px, tab_dq = st.tabs(["Risk vs return", "Momentum ranking", "Price paths", "Data quality"])
+tab_rr, tab_mom, tab_px, tab_dq = st.tabs(["Risk vs return", "Return ranking", "Price paths", "Data quality"])
 
 # ---------- Risk vs return ----------
 
 with tab_rr:
-    best = df.loc[df["return_per_vol"].idxmax()]
+    best = df.loc[df["ret_per_vol"].idxmax()]
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Median momentum", f"{df['momentum'].median():.1%}")
+    c1.metric(f"Median {RET_LABEL.lower()}", f"{df['ret'].median():.1%}")
     c2.metric("Median volatility", f"{df['volatility'].median():.1%}")
-    c3.metric("Share positive", f"{(df['momentum'] > 0).mean():.0%}")
-    c4.metric("Best return / vol", best["symbol"], f"{best['return_per_vol']:.2f}", delta_color="off")
+    c3.metric("Share positive", f"{(df['ret'] > 0).mean():.0%}")
+    c4.metric("Best return / vol", best["symbol"], f"{best['ret_per_vol']:.2f}", delta_color="off")
 
     fig = go.Figure()
     groups = [("Other", df[~df["sector"].isin(highlight)], OTHER)] + [
@@ -129,22 +142,22 @@ with tab_rr:
     for name, g, color in groups:
         fig.add_scatter(
             x=g["volatility"],
-            y=g["momentum"],
+            y=g["ret"],
             mode="markers",
             name=name,
             showlegend=bool(highlight),
             marker=dict(size=11, color=color, line=dict(width=2, color=SURFACE)),
-            customdata=g[["symbol", "name", "sector", "return_per_vol"]],
+            customdata=g[["symbol", "name", "sector", "ret_per_vol"]],
             hovertemplate=(
                 "<b>%{customdata[0]}</b> · %{customdata[1]}<br>%{customdata[2]}<br>"
-                "Momentum %{y:.1%}<br>Volatility %{x:.1%}<br>Return/vol %{customdata[3]:.2f}<extra></extra>"
+                f"{RET_LABEL} %{{y:.1%}}<br>Volatility %{{x:.1%}}<br>Return/vol %{{customdata[3]:.2f}}<extra></extra>"
             ),
         )
     # Selective direct labels: the five best and worst risk-adjusted names.
-    labeled = pd.concat([df.nlargest(5, "return_per_vol"), df.nsmallest(3, "return_per_vol")])
+    labeled = pd.concat([df.nlargest(5, "ret_per_vol"), df.nsmallest(3, "ret_per_vol")])
     fig.add_scatter(
         x=labeled["volatility"],
-        y=labeled["momentum"],
+        y=labeled["ret"],
         mode="text",
         text=labeled["symbol"],
         textposition="top center",
@@ -154,46 +167,49 @@ with tab_rr:
     )
     fig.add_hline(y=0, line=dict(color=AXIS, width=1))
     fig.update_xaxes(title=f"Annualized volatility ({window_label})", tickformat=".0%")
-    fig.update_yaxes(title=f"Momentum ({lookback_label})", tickformat=".0%")
+    fig.update_yaxes(title=f"{RET_LABEL} ({lookback_label})", tickformat=".0%")
     st.plotly_chart(style(fig, 560), width="stretch")
     st.caption("Upper-left is the best place to be: high return, low volatility. Hover any dot for details.")
 
     with st.expander("Table view"):
-        table = df[["symbol", "name", "sector", "momentum", "volatility", "return_per_vol"]]
+        table = df[["symbol", "name", "sector", "total_return", "momentum", "dividends_per_share", "volatility", "ret_per_vol"]]
         st.dataframe(
             table,
             hide_index=True,
             width="stretch",
             column_config={
-                "momentum": st.column_config.NumberColumn(format="percent"),
+                "total_return": st.column_config.NumberColumn("total return", format="percent"),
+                "momentum": st.column_config.NumberColumn("price return", format="percent"),
+                "dividends_per_share": st.column_config.NumberColumn("dividends / share", format="$%.2f"),
                 "volatility": st.column_config.NumberColumn(format="percent"),
-                "return_per_vol": st.column_config.NumberColumn("return / vol", format="%.2f"),
+                "ret_per_vol": st.column_config.NumberColumn("return / vol", format="%.2f"),
             },
         )
         st.download_button("Download CSV", table.to_csv(index=False), "risk_return.csv", "text/csv")
 
-# ---------- Momentum ranking ----------
+# ---------- Return ranking ----------
 
 with tab_mom:
-    ranked = df.sort_values("momentum")
+    ranked = df.sort_values("ret")
     fig = go.Figure(
         go.Bar(
-            x=ranked["momentum"],
+            x=ranked["ret"],
             y=ranked["symbol"],
             orientation="h",
             marker=dict(
-                color=[POSITIVE if m >= 0 else NEGATIVE for m in ranked["momentum"]],
+                color=[POSITIVE if r >= 0 else NEGATIVE for r in ranked["ret"]],
                 line=dict(width=0),
             ),
-            customdata=ranked[["name", "sector", "close_start", "close_end"]],
+            customdata=ranked[["name", "sector", "close_start", "close_end", "momentum", "total_return", "dividends_per_share"]],
             hovertemplate=(
                 "<b>%{y}</b> · %{customdata[0]}<br>%{customdata[1]}<br>"
-                "Momentum %{x:.1%}<br>$%{customdata[2]:.2f} → $%{customdata[3]:.2f}<extra></extra>"
+                "Price return %{customdata[4]:.1%} ($%{customdata[2]:.2f} → $%{customdata[3]:.2f})<br>"
+                "Total return %{customdata[5]:.1%} (dividends $%{customdata[6]:.2f}/share)<extra></extra>"
             ),
         )
     )
     fig.update_layout(bargap=0.25)
-    fig.update_xaxes(title=f"Momentum ({lookback_label})", tickformat=".0%", side="top")
+    fig.update_xaxes(title=f"{RET_LABEL} ({lookback_label})", tickformat=".0%", side="top")
     fig.update_yaxes(tickfont=dict(size=10), showgrid=False)
     st.plotly_chart(style(fig, max(500, 15 * len(ranked))), width="stretch")
     st.caption("Blue bars gained over the lookback, red bars lost.")
@@ -207,7 +223,7 @@ with tab_px:
         df["symbol"].tolist(),
         default=default,
         max_selections=MAX_LINES,
-        help="Defaults to the five strongest momentum names.",
+        help="Defaults to the five strongest performers.",
     )
     prices = load_prices(db, as_of, tuple(picked), lookback)
     fig = go.Figure()
@@ -215,7 +231,7 @@ with tab_px:
         g = prices[prices["symbol"] == sym]
         fig.add_scatter(
             x=g["date"],
-            y=g["indexed"],
+            y=g[IDX_COL],
             mode="lines",
             name=sym,
             line=dict(width=2, color=SERIES[i]),
@@ -224,14 +240,17 @@ with tab_px:
         )
         if len(g) and len(picked) <= 4:
             fig.add_annotation(
-                x=g["date"].iloc[-1], y=g["indexed"].iloc[-1], text=sym, xanchor="left",
+                x=g["date"].iloc[-1], y=g[IDX_COL].iloc[-1], text=sym, xanchor="left",
                 showarrow=False, xshift=6, font=dict(color=INK_2, size=11),
             )
     fig.add_hline(y=100, line=dict(color=AXIS, width=1, dash="dot"))
     fig.update_layout(hovermode="x unified")
-    fig.update_yaxes(title="Indexed close (start = 100)")
+    fig.update_yaxes(title=f"Growth of 100 ({RET_LABEL.lower()})")
     st.plotly_chart(style(fig), width="stretch")
-    st.caption(f"Each line starts at 100 at the start of the lookback window ({lookback_label}), so steady climbs and one-off jumps look different.")
+    st.caption(
+        f"Each line starts at 100 at the start of the lookback window ({lookback_label}), so steady climbs and one-off jumps look different."
+        + (" Dividends are reinvested, so each line ends at the stock's total return." if include_dividends else "")
+    )
 
 # ---------- Data quality ----------
 

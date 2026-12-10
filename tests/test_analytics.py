@@ -26,11 +26,13 @@ def test_risk_return_joins_both_screens_and_sector(conn):
 
     df = risk_return(conn, lookback_days=3, window_days=3)
 
-    assert list(df["symbol"]) == ["AAPL", "XOM"]  # ranked by momentum
+    assert list(df["symbol"]) == ["AAPL", "XOM"]  # ranked by total return
     aapl = df.iloc[0]
     assert aapl["sector"] == "Tech"
     assert aapl["momentum"] == pytest.approx(0.20)
-    assert aapl["return_per_vol"] == pytest.approx(aapl["momentum"] / aapl["volatility"])
+    # No dividends seeded, so total return equals price return.
+    assert aapl["total_return"] == pytest.approx(aapl["momentum"])
+    assert aapl["dividends_per_share"] == 0
 
 
 def test_risk_return_drops_symbols_missing_either_screen(conn):
@@ -66,3 +68,33 @@ def test_coverage_and_quality_summary(conn):
     summary, findings = quality_summary(conn)
     assert set(summary["check"]) == set(findings)
     assert (summary["findings"] == summary["check"].map(lambda c: len(findings[c]))).all()
+
+
+def add_dividend(conn, symbol, date, amount):
+    conn.execute(
+        "INSERT INTO corporate_actions (symbol, date, action_type, value) VALUES (?, ?, 'dividend', ?)",
+        (symbol, date, amount),
+    )
+
+
+def test_risk_return_total_return_includes_dividends(conn):
+    seed(conn, "KO", [100, 100, 100, 100])
+    add_dividend(conn, "KO", "2024-01-03", 5)
+
+    row = risk_return(conn, lookback_days=3, window_days=3).iloc[0]
+
+    assert row["momentum"] == pytest.approx(0.0)
+    assert row["total_return"] == pytest.approx(0.05)
+    assert row["dividends_per_share"] == 5
+
+
+def test_price_history_tr_index_reinvests_dividends_but_not_on_base_day(conn):
+    seed(conn, "KO", [999, 100, 98, 99])  # window is the last 3 closes
+    add_dividend(conn, "KO", "2024-01-02", 7)  # base day of the window: ignored
+    add_dividend(conn, "KO", "2024-01-03", 2)  # price drops 2 on the ex-date
+
+    df = price_history(conn, ["KO"], lookback_days=2)
+
+    assert list(df["indexed"]) == pytest.approx([100, 98, 99])
+    expected = [100, 100 * (98 + 2) / 100, 100 * (98 + 2) / 100 * 99 / 98]
+    assert list(df["tr_indexed"]) == pytest.approx(expected)
