@@ -6,6 +6,10 @@ screens with SQL window functions.
 
 ## Dashboard
 
+**Live:** https://selclouthmarketwarehouse.streamlit.app
+
+To run it locally:
+
 ```
 streamlit run src/dashboard.py
 ```
