@@ -10,8 +10,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from analytics import coverage, price_history, quality_summary, risk_return
-
-DB_PATH = "data/market.db"
+from data_source import latest_date, resolve_db
 
 # Palette: validated categorical order (fixed, never cycled), diverging poles,
 # and recessive chrome. Light theme only (see .streamlit/config.toml).
@@ -30,8 +29,18 @@ VOL_WINDOWS = {"1 month": 21, "3 months": 63, "6 months": 126}
 st.set_page_config(page_title="Market Warehouse", layout="wide")
 
 
-def query(fn, *args):
-    conn = sqlite3.connect(DB_PATH)
+@st.cache_data(ttl=3600, show_spinner="Checking for new data…")
+def current_db() -> tuple[str, str]:
+    """(db path, latest price date). Re-checked hourly; the download itself
+    only happens when the cached copy is older than data_source.MAX_AGE_SECONDS."""
+    path = resolve_db()
+    return str(path), latest_date(path)
+
+
+# The loaders take the db path and its latest date as arguments purely so
+# they're part of the cache key: new nightly data invalidates old results.
+def query(db, fn, *args):
+    conn = sqlite3.connect(db)
     try:
         return fn(conn, *args)
     finally:
@@ -39,23 +48,23 @@ def query(fn, *args):
 
 
 @st.cache_data
-def load_risk_return(lookback, window):
-    return query(risk_return, lookback, window)
+def load_risk_return(db, as_of, lookback, window):
+    return query(db, risk_return, lookback, window)
 
 
 @st.cache_data
-def load_prices(symbols, lookback):
-    return query(price_history, list(symbols), lookback)
+def load_prices(db, as_of, symbols, lookback):
+    return query(db, price_history, list(symbols), lookback)
 
 
 @st.cache_data
-def load_quality():
-    return query(quality_summary)
+def load_quality(db, as_of):
+    return query(db, quality_summary)
 
 
 @st.cache_data
-def load_coverage():
-    return query(coverage)
+def load_coverage(db, as_of):
+    return query(db, coverage)
 
 
 def style(fig: go.Figure, height: int = 520) -> go.Figure:
@@ -84,7 +93,8 @@ with st.sidebar:
     window_label = st.select_slider("Volatility window", list(VOL_WINDOWS), value="3 months")
     lookback, window = LOOKBACKS[lookback_label], VOL_WINDOWS[window_label]
 
-df = load_risk_return(lookback, window)
+db, as_of = current_db()
+df = load_risk_return(db, as_of, lookback, window)
 sectors = sorted(df["sector"].unique())
 
 with st.sidebar:
@@ -94,7 +104,7 @@ with st.sidebar:
         max_selections=MAX_HIGHLIGHT,
         help=f"Up to {MAX_HIGHLIGHT}; everything else is drawn in gray.",
     )
-    st.caption(f"{len(df)} symbols with enough history · {lookback} / {window} trading days")
+    st.caption(f"Prices through **{as_of}** · {len(df)} symbols with enough history · {lookback} / {window} trading days")
 
 # Color follows the sector, assigned by selection order, so adding a third
 # sector never repaints the first two.
@@ -199,7 +209,7 @@ with tab_px:
         max_selections=MAX_LINES,
         help="Defaults to the five strongest momentum names.",
     )
-    prices = load_prices(tuple(picked), lookback)
+    prices = load_prices(db, as_of, tuple(picked), lookback)
     fig = go.Figure()
     for i, sym in enumerate(picked):
         g = prices[prices["symbol"] == sym]
@@ -226,7 +236,7 @@ with tab_px:
 # ---------- Data quality ----------
 
 with tab_dq:
-    summary, findings = load_quality()
+    summary, findings = load_quality(db, as_of)
     clean = (summary["findings"] == 0).sum()
     st.subheader(f"{clean} of {len(summary)} checks clean")
     for _, row in summary.iterrows():
@@ -239,5 +249,5 @@ with tab_dq:
                 st.dataframe(findings[row["check"]], hide_index=True, width="stretch")
 
     st.subheader("Coverage by symbol")
-    cov = load_coverage()
+    cov = load_coverage(db, as_of)
     st.dataframe(cov, hide_index=True, width="stretch")

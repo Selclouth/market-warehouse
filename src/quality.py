@@ -1,5 +1,6 @@
 import re
 import sqlite3
+import sys
 from pathlib import Path
 
 CHECKS_PATH = Path(__file__).resolve().parent.parent / "sql" / "quality_checks.sql"
@@ -26,6 +27,18 @@ def run_checks(conn: sqlite3.Connection) -> dict[str, list[tuple]]:
     return results
 
 
+# Checks whose findings mean the data itself is corrupt, so the nightly
+# refresh must not publish it. The rest (stale symbols, big jumps, missing
+# days, unfinished backfill) can be legitimately transient -- a halted stock,
+# a real crash, Yahoo lagging a day -- and blocking on them would freeze the
+# dashboard on old data, so they're reported but don't fail the run.
+BLOCKING_CHECKS = ("ohlc_consistency", "invalid_corporate_actions")
+
+
+def blocking_findings(results: dict[str, tuple]) -> list[str]:
+    return [name for name in BLOCKING_CHECKS if results.get(name, ((), []))[1]]
+
+
 def print_report(results: dict[str, tuple]) -> None:
     for name, (columns, rows) in results.items():
         status = "OK" if not rows else f"{len(rows)} finding(s)"
@@ -37,5 +50,13 @@ def print_report(results: dict[str, tuple]) -> None:
 
 
 if __name__ == "__main__":
+    # --gate: exit nonzero if any blocking check has findings.
     conn = sqlite3.connect(DB_PATH)
-    print_report(run_checks(conn))
+    results = run_checks(conn)
+    print_report(results)
+    if "--gate" in sys.argv[1:]:
+        blocked = blocking_findings(results)
+        if blocked:
+            print(f"BLOCKED: findings in {', '.join(blocked)}")
+            sys.exit(1)
+        print("Gate passed.")

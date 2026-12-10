@@ -22,6 +22,28 @@ Momentum lookback and volatility window are adjustable in the sidebar.
 Chart data comes from `src/analytics.py`, which reuses the SQL screens
 and quality checks and is covered by `tests/test_analytics.py`.
 
+## Daily data refresh
+
+`.github/workflows/refresh-data.yml` runs at 06:00 UTC Tuesday-Saturday
+(after each US trading day): it downloads the last published db, tops it
+up with `src/backfill.py`, runs the quality checks, and uploads the db to
+the `data-latest` GitHub release. The dashboard (`src/data_source.py`)
+downloads that file, re-checking at most every 6 hours, and reads whichever
+of it and the local `data/market.db` has newer prices. The sidebar shows
+the "prices through" date.
+
+The db is published as a release asset instead of committed because git
+keeps every version of a binary file, so daily commits would grow the
+repo by hundreds of MB a year. The committed `data/market.db` is only a
+fallback for before the first refresh run.
+
+Only corrupt-data checks (`ohlc_consistency`, `invalid_corporate_actions`)
+block publishing; the others are reported in the run summary but don't
+fail it, since they can be legitimately transient. Run it manually from
+the Actions tab ("Refresh data" -> "Run workflow"). Yahoo occasionally
+blocks requests from GitHub's servers; a failed run just leaves the
+previous day's data in place.
+
 ## Decisions
 
 **Universe:** S&P 100, 5 years daily (~126k rows). Note this list is
@@ -75,7 +97,7 @@ full 5-year history for all 101 S&P 100 constituents (~125k price
 rows), `src/quality.py` runs clean against it, and `src/screens.py`
 ranks the universe by trailing momentum and realized volatility.
 
-Test suite (`pytest`, 39 tests) covers fetch error handling and ticker
+Test suite (`pytest`, 46 tests) covers fetch error handling and ticker
 normalization, loader upserts, backfill's incremental resume logic,
 every data-quality check, and the momentum/volatility SQL against
 independently-computed expected values. Network calls are mocked;

@@ -1,0 +1,75 @@
+name: Refresh data
+
+# Tops the warehouse up with the latest daily prices and publishes the db as
+# the `data-latest` release asset, which the dashboard downloads
+# (src/data_source.py). Publishing as a release asset rather than a commit
+# keeps git history from growing by a full copy of the db every day.
+
+on:
+  schedule:
+    # 06:00 UTC Tue-Sat, i.e. the night after each US trading day (Mon-Fri).
+    # backfill.py fetches up to date.today() exclusive, so running after
+    # midnight UTC is what makes the previous session's close included.
+    - cron: "0 6 * * 2-6"
+  workflow_dispatch: # "Run workflow" button on the Actions tab
+
+concurrency:
+  group: refresh-data
+  cancel-in-progress: false
+
+permissions:
+  contents: write # create/update the data-latest release
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Start from the last published db
+        # Falls back to the db committed in the repo on the very first run,
+        # before the release exists.
+        run: |
+          if gh release download data-latest --pattern market.db --dir data --clobber; then
+            echo "Using published db"
+          else
+            echo "No published db yet; starting from the committed data/market.db"
+          fi
+          echo "BEFORE=$(python src/data_source.py data/market.db)" >> "$GITHUB_ENV"
+
+      - name: Backfill
+        run: python src/backfill.py
+
+      - name: Quality gate
+        # Fails the run (and skips publishing) only on corrupt-data checks;
+        # see BLOCKING_CHECKS in src/quality.py.
+        run: |
+          set -o pipefail
+          python src/quality.py --gate | tee quality.txt
+
+      - name: Publish db
+        run: |
+          AFTER=$(python src/data_source.py data/market.db)
+          gh release view data-latest > /dev/null 2>&1 || \
+            gh release create data-latest --title "Latest warehouse data" \
+              --notes "Updated nightly by the Refresh data workflow." --latest=false
+          gh release upload data-latest data/market.db --clobber
+          gh release edit data-latest \
+            --notes "Prices through ${AFTER}. Refreshed $(date -u '+%Y-%m-%d %H:%M UTC') by the Refresh data workflow."
+          {
+            echo "### Prices through ${AFTER} (was ${BEFORE})"
+            echo '```'
+            cat quality.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
