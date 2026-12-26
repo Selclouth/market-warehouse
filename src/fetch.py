@@ -52,6 +52,18 @@ def fetch_symbol(ticker: str, start: str, end: str) -> tuple[pd.DataFrame, pd.Da
             raise SymbolNotFoundError(f"Symbol {ticker} not found: {e}") from e
         raise
 
+    # When the requested range has no session (e.g. only a market holiday),
+    # Yahoo can answer with a live-quote bar for the previous session. yfinance
+    # trims bars past `end` but not before `start`, and loading that bar would
+    # overwrite the settled row with a less accurate one (observed on UPS on
+    # 2026-12-25: a low half a cent above the open).
+    dates = raw.index.strftime("%Y-%m-%d")
+    raw = raw[(dates >= start) & (dates < end)]
+    if raw.empty:
+        raise NoTradingDaysError(
+            f"No trading days found for {ticker} between {start} and {end}"
+        )
+
     action_cols = [
         c for c in ("Dividends", "Stock Splits", "Capital Gains")
         if c in raw.columns

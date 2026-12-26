@@ -98,6 +98,10 @@ required catching `curl_cffi`'s `HTTPError`, not `requests`': yfinance
 class from the one in the standard `requests` library despite the
 matching name and interface.
 
+`src/fetch.py` also drops any bar outside the requested dates. On a market
+holiday Yahoo can return the previous session's live-quote bar instead of
+nothing, and loading it would overwrite that day's settled prices.
+
 ## Status
 
 Phase 0 (setup), Phase 1 (single-symbol fetch), Phase 2 (schema,
@@ -109,7 +113,7 @@ complete. `data/market.db` holds full 5-year history for all 101 S&P
 against it, and `src/screens.py` ranks the universe by trailing price
 momentum, total return, and realized volatility.
 
-Test suite (`pytest`, 52 tests) covers fetch error handling and ticker
+Test suite (`pytest`, 54 tests) covers fetch error handling and ticker
 normalization, loader upserts, backfill's incremental resume logic,
 every data-quality check, the momentum/total-return/volatility SQL
 against independently-computed expected values, the dashboard's data
