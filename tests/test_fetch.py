@@ -143,3 +143,39 @@ def test_actions_are_separated_from_bars(mock_ticker_cls):
     assert "Dividends" not in bars.columns
     assert len(actions) == 1
     assert actions.iloc[0]["Stock Splits"] == 10
+
+
+# The bar Yahoo returned for UPS when asked for only 2026-12-25, a holiday.
+STALE_UPS_BAR = ("2026-12-24", 114.23, 115.47, 114.235, 115.13, 1414864, 0, 0)
+
+
+@patch("fetch.yf.Ticker")
+def test_only_a_bar_before_start_is_no_trading_days(mock_ticker_cls):
+    mock_ticker = MagicMock()
+    raw = make_bars([STALE_UPS_BAR])
+    raw.index = raw.index.tz_localize("America/New_York")  # as yfinance returns it
+    mock_ticker.history.return_value = raw
+    mock_ticker_cls.return_value = mock_ticker
+
+    with pytest.raises(NoTradingDaysError):
+        fetch_symbol("UPS", "2026-12-25", "2026-12-26")
+
+
+@patch("fetch.yf.Ticker")
+def test_bars_and_actions_outside_requested_range_are_dropped(mock_ticker_cls):
+    mock_ticker = MagicMock()
+    raw = make_bars(
+        [
+            ("2024-01-02", 10, 11, 9, 10.5, 100, 0, 0.5),  # before start
+            ("2024-01-03", 11, 12, 10, 11.5, 150, 0, 0.6),  # start is inclusive
+            ("2024-01-04", 12, 13, 11, 12.5, 200, 0, 0.7),  # end is exclusive
+        ]
+    )
+    raw.index = raw.index.tz_localize("America/New_York")
+    mock_ticker.history.return_value = raw
+    mock_ticker_cls.return_value = mock_ticker
+
+    bars, actions = fetch_symbol("AAPL", "2024-01-03", "2024-01-04")
+
+    assert bars["Close"].tolist() == [11.5]
+    assert actions["Dividends"].tolist() == [0.6]
